@@ -14,8 +14,10 @@
 #include <sys/mman.h>
 #if defined(HAVE_DRM_DRM_H)
 # include <drm/drm.h>
+# include <drm/drm_fourcc.h>
 #elif defined(HAVE_LIBDRM_DRM_H)
 # include <libdrm/drm.h>
+# include <libdrm/drm_fourcc.h>
 #endif
 
 #include <core/gp_debug.h>
@@ -29,6 +31,51 @@
 #include <backends/gp_linux_drm.h>
 
 #if defined(HAVE_DRM_DRM_H) || defined(HAVE_LIBDRM_DRM_H)
+
+/* Grayscale formats were added in newer kernel/libdrm headers */
+#ifndef DRM_FORMAT_R1
+# define DRM_FORMAT_R1 fourcc_code('R', '1', ' ', ' ')
+#endif
+#ifndef DRM_FORMAT_R2
+# define DRM_FORMAT_R2 fourcc_code('R', '2', ' ', ' ')
+#endif
+#ifndef DRM_FORMAT_R4
+# define DRM_FORMAT_R4 fourcc_code('R', '4', ' ', ' ')
+#endif
+
+/* Value of the plane "type" property, not part of the uAPI headers */
+#define DRM_PLANE_TYPE_PRIMARY 1
+
+struct drm_pixel_format {
+	uint32_t fourcc;
+	uint32_t bpp;
+	gp_pixel_type pixel_type;
+};
+
+/*
+ * Grayscale formats in order of preference.
+ *
+ * These are supported only by monochrome and grayscale displays and if the
+ * primary plane supports them they describe what the display really is,
+ * other formats such as XRGB8888 are converted in the kernel. Deeper formats
+ * are preferred since they have more gray levels. The pixels are packed with
+ * the first pixel in the most significant bits, which matches the gfxprim UB
+ * pixel types.
+ */
+static const struct drm_pixel_format drm_gray_formats[] = {
+	{DRM_FORMAT_R8, 8, GP_PIXEL_G8},
+	{DRM_FORMAT_R4, 4, GP_PIXEL_G4_UB},
+	{DRM_FORMAT_R2, 2, GP_PIXEL_G2_UB},
+	{DRM_FORMAT_R1, 1, GP_PIXEL_G1_UB},
+};
+
+static const struct drm_pixel_format drm_xrgb8888 = {
+	DRM_FORMAT_XRGB8888, 32, GP_PIXEL_xRGB8888
+};
+
+static const struct drm_pixel_format drm_rgb565 = {
+	DRM_FORMAT_RGB565, 16, GP_PIXEL_RGB565_LE
+};
 
 static int drm_open(const char *drm_path)
 {
@@ -114,6 +161,9 @@ struct backend_drm_priv {
 	uint32_t mm_width;
 	uint32_t mm_height;
 
+	/* Framebuffer pixel format */
+	const struct drm_pixel_format *fmt;
+
 	/* Set if hardware cursor was initialized */
 	int have_cursor;
 
@@ -139,11 +189,12 @@ static int mmap_fb(struct backend_drm_priv *priv, struct backend_drm_fb *fb)
 	struct drm_mode_create_dumb creq = {
 		.width = priv->mode.hdisplay,
 		.height = priv->mode.vdisplay,
-		.bpp = 32,
+		.bpp = priv->fmt->bpp,
 	};
 
-	GP_DEBUG(1, "Allocating fb buffer %ux%u",
-	         (unsigned int)creq.width, (unsigned int)creq.height);
+	GP_DEBUG(1, "Allocating fb buffer %ux%u %s",
+	         (unsigned int)creq.width, (unsigned int)creq.height,
+	         gp_pixel_type_name(priv->fmt->pixel_type));
 
 	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) {
 		GP_DEBUG(1, "ioctl() DRM_IOCTL_MODE_CREATE_DUMB failed: %s", strerror(errno));
@@ -160,17 +211,16 @@ static int mmap_fb(struct backend_drm_priv *priv, struct backend_drm_fb *fb)
 		.handle = fb->handle
 	};
 
-	struct drm_mode_fb_cmd fb_add = {
+	struct drm_mode_fb_cmd2 fb_add = {
 		.width = creq.width,
 		.height = creq.height,
-		.pitch = creq.pitch,
-		.depth = 24,
-		.bpp = 32,
-		.handle = fb->handle
+		.pixel_format = priv->fmt->fourcc,
+		.handles = {fb->handle},
+		.pitches = {creq.pitch},
 	};
 
-	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb_add)) {
-		GP_DEBUG(1, "ioctl() DRM_IOCTL_MODE_ADDFB failed: %s", strerror(errno));
+	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb_add)) {
+		GP_DEBUG(1, "ioctl() DRM_IOCTL_MODE_ADDFB2 failed: %s", strerror(errno));
 		goto err0;
 	}
 
@@ -240,7 +290,7 @@ static int alloc_fb_pixmap(struct backend_drm_priv *priv)
 	priv->fb_pixmap.w = fb->w;
 	priv->fb_pixmap.h = fb->h;
 	priv->fb_pixmap.bytes_per_row = fb->pitch;
-	priv->fb_pixmap.pixel_type = GP_PIXEL_xRGB8888;
+	priv->fb_pixmap.pixel_type = priv->fmt->pixel_type;
 
 	return 0;
 }
@@ -384,6 +434,192 @@ static void drm_move_cursor(void *priv, uint32_t x, uint32_t y)
 
 	if (ioctl(drm_priv->drm_fd, DRM_IOCTL_MODE_CURSOR, &cursor_move))
 		GP_WARN("Failed to move cursor: %s", strerror(errno));
+}
+
+/*
+ * Returns index of the crtc in the card resources, that is the bit position in
+ * the plane possible_crtcs mask, or -1 if not found.
+ */
+static int crtc_index(uint32_t crtc_id, const uint32_t *crtc_ids, uint32_t count_crtcs)
+{
+	uint32_t i;
+
+	for (i = 0; i < count_crtcs && i < 32; i++) {
+		if (crtc_ids[i] == crtc_id)
+			return i;
+	}
+
+	return -1;
+}
+
+/*
+ * Returns 1 if plane is a primary plane, 0 if not and -1 on failure.
+ */
+static int plane_is_primary(int drm_fd, uint32_t plane_id)
+{
+	struct drm_mode_obj_get_properties props = {
+		.obj_id = plane_id,
+		.obj_type = DRM_MODE_OBJECT_PLANE,
+	};
+	uint32_t *prop_ids = NULL, i;
+	uint64_t *prop_vals = NULL;
+	int ret = -1;
+
+	if (ioctl(drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) || !props.count_props)
+		return -1;
+
+	prop_ids = malloc(props.count_props * sizeof(uint32_t));
+	prop_vals = malloc(props.count_props * sizeof(uint64_t));
+	if (!prop_ids || !prop_vals)
+		goto out;
+
+	props.props_ptr = (uint64_t)(unsigned long)prop_ids;
+	props.prop_values_ptr = (uint64_t)(unsigned long)prop_vals;
+
+	if (ioctl(drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props)) {
+		GP_DEBUG(1, "ioctl() DRM_IOCTL_MODE_OBJ_GETPROPERTIES failed: %s", strerror(errno));
+		goto out;
+	}
+
+	for (i = 0; i < props.count_props; i++) {
+		struct drm_mode_get_property prop = {
+			.prop_id = prop_ids[i],
+		};
+
+		if (ioctl(drm_fd, DRM_IOCTL_MODE_GETPROPERTY, &prop))
+			continue;
+
+		if (!strcmp(prop.name, "type")) {
+			ret = prop_vals[i] == DRM_PLANE_TYPE_PRIMARY;
+			break;
+		}
+	}
+out:
+	free(prop_ids);
+	free(prop_vals);
+	return ret;
+}
+
+static int have_format(const uint32_t *formats, uint32_t count, uint32_t fourcc)
+{
+	uint32_t i;
+
+	for (i = 0; i < count; i++) {
+		if (formats[i] == fourcc)
+			return 1;
+	}
+
+	return 0;
+}
+
+static const struct drm_pixel_format *select_format(int drm_fd,
+                                                    const uint32_t *formats,
+                                                    uint32_t count)
+{
+	struct drm_get_cap pref_depth = {
+		.capability = DRM_CAP_DUMB_PREFERRED_DEPTH,
+	};
+	size_t i;
+
+	for (i = 0; i < GP_ARRAY_SIZE(drm_gray_formats); i++) {
+		if (have_format(formats, count, drm_gray_formats[i].fourcc))
+			return &drm_gray_formats[i];
+	}
+
+	if (ioctl(drm_fd, DRM_IOCTL_GET_CAP, &pref_depth))
+		pref_depth.value = 0;
+
+	if (pref_depth.value == 16 && have_format(formats, count, DRM_FORMAT_RGB565))
+		return &drm_rgb565;
+
+	if (have_format(formats, count, DRM_FORMAT_XRGB8888))
+		return &drm_xrgb8888;
+
+	if (have_format(formats, count, DRM_FORMAT_RGB565))
+		return &drm_rgb565;
+
+	return NULL;
+}
+
+/*
+ * Selects the framebuffer pixel format based on the formats supported by the
+ * crtc primary plane. Falls back to XRGB8888 if the planes cannot be queried.
+ */
+static const struct drm_pixel_format *find_format(int drm_fd, uint32_t crtc_id,
+                                                  const uint32_t *crtc_ids,
+                                                  uint32_t count_crtcs)
+{
+	const struct drm_pixel_format *ret = NULL;
+	struct drm_set_client_cap universal_planes = {
+		.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+		.value = 1,
+	};
+	struct drm_mode_get_plane_res plane_res = {};
+	uint32_t *plane_ids = NULL, i;
+	int crtc_idx;
+
+	crtc_idx = crtc_index(crtc_id, crtc_ids, count_crtcs);
+	if (crtc_idx < 0)
+		goto out;
+
+	/* Primary planes are only listed with universal planes enabled */
+	if (ioctl(drm_fd, DRM_IOCTL_SET_CLIENT_CAP, &universal_planes)) {
+		GP_DEBUG(1, "ioctl() DRM_IOCTL_SET_CLIENT_CAP failed: %s", strerror(errno));
+		goto out;
+	}
+
+	if (ioctl(drm_fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &plane_res) ||
+	    !plane_res.count_planes)
+		goto out;
+
+	plane_ids = malloc(plane_res.count_planes * sizeof(uint32_t));
+	if (!plane_ids)
+		goto out;
+
+	plane_res.plane_id_ptr = (uint64_t)(unsigned long)plane_ids;
+
+	if (ioctl(drm_fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &plane_res)) {
+		GP_DEBUG(1, "ioctl() DRM_IOCTL_MODE_GETPLANERESOURCES failed: %s", strerror(errno));
+		goto out;
+	}
+
+	for (i = 0; i < plane_res.count_planes && !ret; i++) {
+		struct drm_mode_get_plane plane = {
+			.plane_id = plane_ids[i],
+		};
+		uint32_t *formats;
+
+		if (ioctl(drm_fd, DRM_IOCTL_MODE_GETPLANE, &plane))
+			continue;
+
+		if (!(plane.possible_crtcs & (1u << crtc_idx)) || !plane.count_format_types)
+			continue;
+
+		if (plane_is_primary(drm_fd, plane.plane_id) != 1)
+			continue;
+
+		formats = malloc(plane.count_format_types * sizeof(uint32_t));
+		if (!formats)
+			break;
+
+		plane.format_type_ptr = (uint64_t)(unsigned long)formats;
+
+		if (!ioctl(drm_fd, DRM_IOCTL_MODE_GETPLANE, &plane))
+			ret = select_format(drm_fd, formats, plane.count_format_types);
+
+		free(formats);
+	}
+out:
+	free(plane_ids);
+
+	if (!ret) {
+		GP_DEBUG(1, "Failed to find primary plane format, assuming XRGB8888");
+		ret = &drm_xrgb8888;
+	}
+
+	GP_DEBUG(1, "Using framebuffer format %s", gp_pixel_type_name(ret->pixel_type));
+
+	return ret;
 }
 
 #define CONNECTOR_STATUS_CONNECTED 1
@@ -571,6 +807,7 @@ retry:
 
 		priv->connector_id = connector_ids[i];
 		priv->crtc_id = crtc_id;
+		priv->fmt = find_format(drm_fd, crtc_id, crtc_ids, res.count_crtcs);
 		priv->mm_width = conn.mm_width;
 		priv->mm_height = conn.mm_height;
 		priv->mode = modes[0];
